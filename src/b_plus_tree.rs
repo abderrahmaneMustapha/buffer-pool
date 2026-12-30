@@ -494,7 +494,7 @@ impl BTree {
                 
                 // navigating the tree
                 else if node_type == INTERNAL_NODE {
-                    let mut internal  = {
+                    let mut internal = {
                         let root_page_data = root_page_guard.data().unwrap();
                         InternalNode::decode(&root_page_data[..])
                     };
@@ -704,13 +704,177 @@ impl BTree {
             return false;
         };
 
+        let leaf_node_min_size: usize = (self.leaf_node_max_size as usize + 1) / 2;
+        let internal_node_min_size: usize = (self.internal_node_max_size as usize + 1) / 2;
+
+        let mut path_stack: Vec<PathFrame> = vec![];
+
+        {
+            let mut root_page_guard = self.buffer_pool.check_write_page(self.root_page_id).unwrap();
+
+            let node_type = {
+                let mut root_page_data = root_page_guard.data_mut().unwrap();
+
+                root_page_data[0]
+            };
+
+            if node_type == LEAF_NODE {
+                path_stack.push(PathFrame {
+                    slot_to_next_child: usize::MAX,
+                    guard: root_page_guard,
+                });
+            }
+
+            else if node_type == INTERNAL_NODE {
+                let mut internal = {
+                    let root_page_data = root_page_guard.data().unwrap();
+                    InternalNode::decode(&root_page_data[..])
+                };
+
+                let mut slot_to_next_child = internal.find_child_index(key);
+                path_stack.push(PathFrame {
+                    slot_to_next_child,
+                    guard: root_page_guard,
+                });
+
+                loop {
+                    let mut child_page_id = INVALID_PAGE_ID;
+                    let mut node_type: u8 = u8::MAX;
+                
+                    {
+                        child_page_id = internal.entries[slot_to_next_child].1;
+
+                        let child_read_guard = self.buffer_pool.check_read_page(child_page_id).unwrap();
+                        let child_read_data = child_read_guard.data().unwrap();
+
+                        node_type = child_read_data[0];
+
+                        if node_type == INTERNAL_NODE {
+                            let child_internal_node = InternalNode::decode(&child_read_data[..]);
+                            slot_to_next_child = child_internal_node.find_child_index(key);
+                            internal = child_internal_node;
+                        }
+                    }
+
+                    if node_type == LEAF_NODE {
+
+                        slot_to_next_child = INVALID_PAGE_ID as usize;
+
+                        let mut guard = self.buffer_pool.check_write_page(child_page_id).unwrap();
+
+                        {
+                            let data = guard.data_mut().unwrap();
+                            let node = LeafNode::decode(&data[..]);
+
+                            if node.entries.len() > leaf_node_min_size {
+                                path_stack.clear();
+                            }
+                        }
+
+                        path_stack.push(PathFrame {
+                            guard,
+                            slot_to_next_child,
+                        });
+                        break;
+                    }
+
+                    let mut guard = self.buffer_pool.check_write_page(child_page_id).unwrap();
+                    {
+                        let data = guard.data_mut().unwrap();
+                        let node = InternalNode::decode(&data[..]);
+
+                        if node.entries.len() > internal_node_min_size {
+                            path_stack.clear();
+                        }
+                    }
+
+                    path_stack.push(PathFrame {
+                        guard,
+                        slot_to_next_child,
+                    })
+                }
+            }
+        }
+
         let removed = leaf.remove_kv(key);
-
+    
         if removed == true {
-            let mut page_guard = self.buffer_pool.check_write_page(page_id).unwrap();
-            let mut data = page_guard.data_mut().unwrap();
+            let mut leaf_page_guard = path_stack.pop().unwrap().guard;
+            let mut leaf_data = leaf_page_guard.data_mut().unwrap();
 
-            leaf.encode(&mut data[..]);
+            if leaf.entries.len() < leaf_node_min_size {
+                let mut parent_page_guard = path_stack.pop().unwrap().guard;
+                let mut parent_data = parent_page_guard.data_mut().unwrap();
+
+                let mut parent = InternalNode::decode(&parent_data[..]);
+
+                let leaf_index = parent.find_child_index(key);
+
+                if leaf_index == 0 {
+                    let right_sibling_page_id = parent.entries[leaf_index + 1].1;
+                    let mut right_sibling_guard = self.buffer_pool.check_write_page(right_sibling_page_id).unwrap();
+                    let right_sibling_data = right_sibling_guard.data_mut().unwrap();
+                    let mut right_sibling = LeafNode::decode(&right_sibling_data[..]);
+
+                    let right_sibling_len = right_sibling.entries.len();
+
+                    if right_sibling_len > leaf_node_min_size {
+                        let borrowed_entry = right_sibling.entries.remove(0);
+                        parent.entries[leaf_index + 1] = (right_sibling.entries[0].0, right_sibling_page_id);
+                        leaf.entries.push(borrowed_entry);
+                    }
+                } else if leaf_index == parent.entries.len() - 1 {
+                    let left_sibling_page_id = parent.entries[leaf_index - 1].1;
+                    let mut left_sibling_guard = self.buffer_pool.check_write_page(left_sibling_page_id).unwrap();
+                    let mut left_sibling_data = left_sibling_guard.data_mut().unwrap();
+                    let mut left_sibling = LeafNode::decode(&left_sibling_data[..]);
+
+                    let left_sibling_len = left_sibling.entries.len();
+                    
+                    if left_sibling_len > leaf_node_min_size {
+                        let borrowed_entry = left_sibling.entries.pop().unwrap();
+                        leaf.entries.insert(0, borrowed_entry);
+                        parent.entries[leaf_index] = (borrowed_entry.0, page_id);
+                    }
+                } else {
+                    let left_sibling_page_id = parent.entries[leaf_index - 1].1;
+                    let mut left_sibling_guard = self.buffer_pool.check_write_page(left_sibling_page_id).unwrap();
+                    let mut left_sibling_data = left_sibling_guard.data_mut().unwrap();
+                    let mut left_sibling = LeafNode::decode(&left_sibling_data[..]);
+            
+        
+                    let left_sibling_len = left_sibling.entries.len();
+                    let mut right_sibling_len = usize::MAX;
+                    
+                    if left_sibling_len > leaf_node_min_size {
+                        let borrowed_entry = left_sibling.entries.pop().unwrap();
+                        leaf.entries.insert(0, borrowed_entry);
+                        parent.entries[leaf_index] = (borrowed_entry.0, page_id);
+                    } else {
+                        let right_sibling_page_id = parent.entries[leaf_index + 1].1;
+                        let mut right_sibling_guard = self.buffer_pool.check_write_page(right_sibling_page_id).unwrap();
+                        let right_sibling_data = right_sibling_guard.data_mut().unwrap();
+                        let mut right_sibling = LeafNode::decode(&right_sibling_data[..]);
+
+                        right_sibling_len = right_sibling.entries.len();
+
+                        if right_sibling_len > leaf_node_min_size {
+                            let borrowed_entry = right_sibling.entries.remove(0);
+                            parent.entries[leaf_index + 1] = (right_sibling.entries[0].0, right_sibling_page_id);
+                            leaf.entries.push(borrowed_entry);
+                        }
+                    }
+
+                    /*
+                    if right_sibling_len <= leaf_node_min_size {
+                     /// if none worked just merge baby
+                    }
+                    */
+                }
+
+            }
+
+            leaf.encode(&mut leaf_data[..]);
         }
 
         return removed;
